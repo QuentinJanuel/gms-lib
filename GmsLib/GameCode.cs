@@ -39,21 +39,17 @@ public static class GameCode
     /// assembled from control flow and has none, so it carries no token -- which is a thing the
     /// format allows and a mod is told about when it tries to point at one.
     ///
-    /// Format 3 added <c>events</c> and <c>sounds</c>. Both are emitted here, and <c>events</c> is
-    /// empty: this backend addresses a statement by the instruction it moves (see
-    /// <see cref="Detour"/>), and an object event's code entry is not something it can move a
-    /// mod's call into yet. An empty list is what the format says to emit when a backend cannot
-    /// address those statements, and a mod that finds nothing there says so rather than concluding
-    /// the game's objects do nothing. <c>sounds</c> is real, and every sound in it is
+    /// Format 3 added <c>events</c> and <c>sounds</c>, and format 4 <c>rooms</c>. Every sound is
     /// non-exclusive: GameMaker Studio mixes as many sounds as a game asks for, so the single
     /// multimedia slot <c>exclusive</c> describes is a GameMaker 8 thing and nothing here holds it.
     ///
-    /// Format 4 added <c>rooms</c>: the code a room runs when it loads. Empty here for the same
-    /// reason <c>events</c> is -- a room's and an instance's creation code are compiled into code
-    /// entries this backend does not walk, and nothing it can detour into. A mod whose job is room
-    /// code will find none and should say so.
+    /// Format 5 filled in <c>events</c> and <c>rooms</c>, which this backend had emitted empty: every
+    /// event of every object, a room's creation code and each placed instance's, all addressable. A
+    /// detour (see <see cref="Detour"/>) works on any code entry, not only a script's, so a token
+    /// outside a script carries the code entry's own name as a fourth payload field. On GameMaker 2.3
+    /// and later nothing carries a token, since <see cref="Detour"/> refuses those games outright.
     /// </remarks>
-    public const int Format = 4;
+    public const int Format = 5;
 
     /// <summary>The protocol's event names, by GameMaker's event type and subtype.</summary>
     private static readonly (string Name, EventType Type, uint Subtype)[] Events =
@@ -95,6 +91,9 @@ public static class GameCode
             json.WriteStartObject();
             json.WriteNumber("format", Format);
 
+            // Detour refuses GameMaker 2.3 and later, so a token there would be a promise nobody keeps.
+            var addressable = !data.IsVersionAtLeast(2, 3);
+
             json.WriteStartArray("scripts");
             foreach (var script in data.Scripts)
             {
@@ -108,11 +107,14 @@ public static class GameCode
                 json.WriteStartObject();
                 json.WriteString("name", name);
                 json.WritePropertyName("body");
-                mapper.Code(json, script.Code, addressableAs: name);
+                json.WriteRawValue(mapper.Body([script.Code], addressable ? name : null, script: true), skipInputValidation: true);
                 json.WriteEndObject();
             }
             json.WriteEndArray();
 
+            // Every event is mapped once; the six the protocol names appear in the object's own
+            // `events` too, as the same value.
+            var events = new List<(string Name, string Body)>();
             json.WriteStartArray("objects");
             foreach (var obj in data.GameObjects)
             {
@@ -124,37 +126,36 @@ public static class GameCode
                 json.WriteStartObject();
                 json.WriteString("name", name);
                 json.WriteStartObject("events");
-                foreach (var (eventName, type, subtype) in Events)
+                for (var type = 0; type < obj.Events.Count; type++)
                 {
-                    if ((int)type >= obj.Events.Count)
+                    foreach (var ev in obj.Events[type])
                     {
-                        continue;
-                    }
-
-                    var ev = obj.Events[(int)type].FirstOrDefault(e => e.EventSubtype == subtype);
-                    if (ev is null)
-                    {
-                        continue;
-                    }
-
-                    json.WritePropertyName(eventName);
-                    json.WriteStartArray();
-                    foreach (var action in ev.Actions)
-                    {
-                        if (action.CodeId is UndertaleCode code)
+                        var entry = $"{name}.{(EventType)type}_{ev.EventSubtype}";
+                        var codes = ev.Actions.Select(action => action.CodeId).OfType<UndertaleCode>();
+                        var body = mapper.Body(codes, addressable ? entry : null, script: false);
+                        events.Add((entry, body));
+                        var protocol = Events.FirstOrDefault(e => (int)e.Type == type && e.Subtype == ev.EventSubtype).Name;
+                        if (protocol is not null)
                         {
-                            mapper.CodeStatements(json, code);
+                            json.WritePropertyName(protocol);
+                            json.WriteRawValue(body, skipInputValidation: true);
                         }
                     }
-                    json.WriteEndArray();
                 }
                 json.WriteEndObject();
                 json.WriteEndObject();
             }
             json.WriteEndArray();
 
-            // Addressable object events: none here, see Format's remarks.
             json.WriteStartArray("events");
+            foreach (var (name, body) in events)
+            {
+                json.WriteStartObject();
+                json.WriteString("name", name);
+                json.WritePropertyName("body");
+                json.WriteRawValue(body, skipInputValidation: true);
+                json.WriteEndObject();
+            }
             json.WriteEndArray();
 
             json.WriteStartArray("sounds");
@@ -172,14 +173,53 @@ public static class GameCode
             }
             json.WriteEndArray();
 
-            // Addressable room and instance creation code: none here, see Format's remarks.
+            // A room's own creation code, then each placed instance's, named the way GameMaker 8's are.
             json.WriteStartArray("rooms");
+            foreach (var room in data.Rooms)
+            {
+                if (room?.Name?.Content is not string roomName)
+                {
+                    continue;
+                }
+
+                if (room.CreationCodeId is UndertaleCode roomCode)
+                {
+                    RoomEntry(json, mapper, $"{roomName}.room", roomName, null, roomCode, addressable);
+                }
+
+                foreach (var instance in room.GameObjects)
+                {
+                    if (instance?.CreationCode is UndertaleCode instanceCode)
+                    {
+                        RoomEntry(
+                            json,
+                            mapper,
+                            $"{roomName}.instance_{instance.InstanceID}",
+                            roomName,
+                            instance.ObjectDefinition?.Name?.Content,
+                            instanceCode,
+                            addressable);
+                    }
+                }
+            }
             json.WriteEndArray();
 
             json.WriteEndObject();
         }
 
         return Encoding.UTF8.GetString(stream.ToArray());
+    }
+
+    private static void RoomEntry(
+        Utf8JsonWriter json, Mapper mapper, string name, string room, string? obj, UndertaleCode code, bool addressable)
+    {
+        json.WriteStartObject();
+        json.WriteString("name", name);
+        json.WritePropertyName("body");
+        json.WriteRawValue(mapper.Body([code], addressable ? name : null, script: false), skipInputValidation: true);
+        json.WriteString("room", room);
+        json.WriteString("object", obj);
+        json.WriteEndObject();
     }
 
     /// <summary>
@@ -257,25 +297,36 @@ public static class GameCode
         /// <summary>
         /// The code entry whose statements may be addressed, and where each of its instructions is.
         ///
-        /// Set only for scripts: an object's event has no way to be inserted into yet, and a token
-        /// naming one would promise something the installer cannot do. Null elsewhere, which is what
-        /// makes <see cref="At"/> write nothing.
+        /// <c>entry</c> is the token's first half; <c>suffix</c> is empty for a script, which
+        /// <see cref="Detour"/> finds by name, and the code entry's own name for anything else. Null
+        /// <c>entry</c> makes <see cref="At"/> write nothing.
         /// </summary>
         private string? entry;
+        private string suffix = "";
         private Dictionary<IGMInstruction, uint>? addresses;
         private DecompileContext? decompiled;
 
-        /// <summary>One code entry's statements as a JSON array.</summary>
-        public void Code(Utf8JsonWriter json, UndertaleCode code, string? addressableAs = null)
+        /// <summary>The statements of <paramref name="codes"/>, in order, as one JSON array.</summary>
+        public string Body(IEnumerable<UndertaleCode> codes, string? addressableAs, bool script)
         {
-            entry = addressableAs;
-            addresses = addressableAs is null ? null : AddressesOf(code);
-            json.WriteStartArray();
-            CodeStatements(json, code);
-            json.WriteEndArray();
+            using var stream = new MemoryStream();
+            using (var json = new Utf8JsonWriter(stream))
+            {
+                json.WriteStartArray();
+                foreach (var code in codes)
+                {
+                    entry = addressableAs;
+                    suffix = script ? "" : $",{code.Name?.Content}";
+                    addresses = addressableAs is null ? null : AddressesOf(code);
+                    CodeStatements(json, code);
+                }
+                json.WriteEndArray();
+            }
+
             entry = null;
             addresses = null;
             decompiled = null;
+            return Encoding.UTF8.GetString(stream.ToArray());
         }
 
         /// <summary>
@@ -302,9 +353,10 @@ public static class GameCode
         /// <summary>
         /// Writes the <c>at</c> token for one statement, when it has one.
         ///
-        /// <c>&lt;script&gt;#&lt;before&gt;,&lt;after&gt;,&lt;afterFirst&gt;</c>, where the two
-        /// addresses are the instruction to detour for each place and <c>afterFirst</c> says which
-        /// side of it the call goes. See <c>Detour</c>, which reads this back.
+        /// <c>&lt;entry&gt;#&lt;before&gt;,&lt;after&gt;,&lt;afterFirst&gt;[,&lt;code&gt;]</c>, where the
+        /// two addresses are the instruction to detour for each place, <c>afterFirst</c> says which
+        /// side of it the call goes, and <c>code</c> names the code entry when it is not a script's.
+        /// See <c>Detour</c>, which reads this back.
         ///
         /// Written only for the statements the block simulator emitted, which is assignments and
         /// calls. An <c>if</c> or a loop is assembled from control flow and has no instruction of its
@@ -332,7 +384,7 @@ public static class GameCode
 
             // "after" moves the statement's own last instruction and runs the call behind it, so the
             // call goes second -- afterFirst is 0.
-            json.WriteString("at", $"{entry}#{first},{last},0");
+            json.WriteString("at", $"{entry}#{first},{last},0{suffix}");
         }
 
         /// <summary>
@@ -343,6 +395,7 @@ public static class GameCode
         public void CodeStatements(Utf8JsonWriter json, UndertaleCode code)
         {
             IStatementNode root;
+            decompiled = null;
             try
             {
                 var one = new DecompileContext(context, code, settings);

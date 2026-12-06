@@ -80,15 +80,15 @@ public static class Detour
         }
 
         var templates = new Dictionary<string, CallTemplate>();
-        foreach (var group in inserts.GroupBy(insert => EntryOf(insert.At)))
+        foreach (var group in inserts.GroupBy(insert => CodeOf(insert.At)))
         {
-            var code = data.Code.ByName($"gml_Script_{group.Key}")
+            var code = data.Code.ByName(group.Key)
                 ?? throw new InvalidOperationException(
-                    $"mod install: cannot insert into {group.Key}, this game has no script by that name");
+                    $"mod install: cannot insert into {EntryOf(group.First().At)}, this game has no code entry {group.Key}");
             if (code.ParentEntry is not null)
             {
                 throw new InvalidOperationException(
-                    $"mod install: cannot insert into {group.Key}, its code is part of another entry");
+                    $"mod install: cannot insert into {EntryOf(group.First().At)}, its code is part of another entry");
             }
 
             var anchors = new List<Anchor>();
@@ -105,7 +105,18 @@ public static class Detour
         }
     }
 
-    /// <summary>The script name in front of a token's <c>#</c>.</summary>
+    /// <summary>
+    /// The code entry a token points into: its fourth payload field when it has one (an object
+    /// event, a room's or an instance's creation code), else the script named in front of the <c>#</c>.
+    /// </summary>
+    private static string CodeOf(string at)
+    {
+        var hash = at.IndexOf('#');
+        var parts = hash < 0 ? [] : at[(hash + 1)..].Split(',', 4);
+        return parts.Length == 4 ? parts[3] : $"gml_Script_{EntryOf(at)}";
+    }
+
+    /// <summary>The entry name in front of a token's <c>#</c>.</summary>
     private static string EntryOf(string at)
     {
         var hash = at.IndexOf('#');
@@ -115,15 +126,15 @@ public static class Detour
     /// <summary>
     /// Where one insertion goes, from its token and place.
     ///
-    /// The token carries both anchors the mapper found -- <c>&lt;script&gt;#&lt;before&gt;,&lt;after&gt;,&lt;afterFirst&gt;</c>
+    /// The token carries both anchors the mapper found -- <c>&lt;entry&gt;#&lt;before&gt;,&lt;after&gt;,&lt;afterFirst&gt;[,&lt;code&gt;]</c>
     /// -- because only the mapper knows whether "after" means this statement's last instruction or
     /// the one it hands control to. An <c>after</c> of -1 is a statement nothing follows.
     /// </summary>
     private static Anchor AnchorOf(ModInstaller.Insert insert)
     {
         var hash = insert.At.IndexOf('#');
-        var parts = hash < 0 ? [] : insert.At[(hash + 1)..].Split(',');
-        if (parts.Length != 3
+        var parts = hash < 0 ? [] : insert.At[(hash + 1)..].Split(',', 4);
+        if (parts.Length is not (3 or 4)
             || !uint.TryParse(parts[0], out var before)
             || !int.TryParse(parts[1], out var after)
             || !int.TryParse(parts[2], out var afterFirst))

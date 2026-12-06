@@ -244,22 +244,22 @@ public class ModGameCodeAtTests
             var checkedKinds = 0;
             var inserts = new List<ModInstaller.Insert>();
 
-            foreach (var script in json.RootElement.GetProperty("scripts").EnumerateArray())
+            var root = json.RootElement;
+            foreach (var entry in root.GetProperty("scripts").EnumerateArray()
+                .Concat(root.GetProperty("events").EnumerateArray())
+                .Concat(root.GetProperty("rooms").EnumerateArray()))
             {
-                var name = script.GetProperty("name").GetString()!;
-                var code = data.Code.ByName($"gml_Script_{name}");
-                if (code is null)
-                {
-                    continue;
-                }
-
+                var name = entry.GetProperty("name").GetString()!;
                 var found = new List<(string Kind, string At)>();
-                CollectTokens(script.GetProperty("body"), found);
+                CollectTokens(entry.GetProperty("body"), found);
                 foreach (var (kind, token) in found)
                 {
                     tokens++;
                     StringAssert.StartsWith(token, $"{name}#", "a token names the wrong entry");
                     var (before, after) = AddressesIn(token);
+                    var payload = token[(token.IndexOf('#') + 1)..].Split(',', 4);
+                    var code = data.Code.ByName(payload.Length == 4 ? payload[3] : $"gml_Script_{name}");
+                    Assert.IsNotNull(code, $"{token} names no code entry");
 
                     // The kind check: the address a statement ends on must be the instruction that
                     // finishes it. A token pointing anywhere else is a mapper out of step with the
@@ -329,27 +329,76 @@ public class ModGameCodeAtTests
     }
 
     /// <summary>
-    /// An object's event carries no token: nothing can install into one yet, and a token would be a
-    /// promise the installer cannot keep.
+    /// Object events and room code are addressable like scripts: every entry is listed, carries
+    /// tokens naming its own code entry, and an insertion at each token lands in that entry.
     /// </summary>
     [TestMethod]
-    public void AnObjectEventCarriesNoToken()
+    public void EventAndRoomCodeCarryTokensTheInstallerAccepts()
     {
         var data = GameWith("global.a = 1;");
-        var objects = new CodeImportGroup(data);
-        objects.QueueReplace("gml_Object_obj_thing_Create_0", "global.b = 2;");
-        objects.Import();
-
-        var json = JsonDocument.Parse(GameCode.Extract(data));
-        foreach (var obj in json.RootElement.GetProperty("objects").EnumerateArray())
+        var code = new CodeImportGroup(data);
+        code.QueueReplace("gml_Object_obj_thing_Step_0", "instance_deactivate_all(true); global.b = 2;");
+        code.QueueReplace("gml_Object_obj_thing_Alarm_3", "global.c = 3;");
+        code.QueueReplace("gml_RoomCC_r_Create", "global.d = 4;");
+        code.QueueReplace("gml_RoomCC_r_7_Create", "global.e = 5;");
+        code.Import();
+        var room = new UndertaleRoom { Name = data.Strings.MakeString("r"), CreationCodeId = data.Code.ByName("gml_RoomCC_r_Create") };
+        room.GameObjects.Add(new UndertaleRoom.GameObject
         {
-            foreach (var ev in obj.GetProperty("events").EnumerateObject())
+            InstanceID = 7,
+            ObjectDefinition = data.GameObjects.ByName("obj_thing"),
+            CreationCode = data.Code.ByName("gml_RoomCC_r_7_Create"),
+        });
+        data.Rooms.Add(room);
+
+        var json = JsonDocument.Parse(GameCode.Extract(data)).RootElement;
+        Assert.AreEqual(GameCode.Format, json.GetProperty("format").GetInt32());
+
+        var entries = json.GetProperty("events").EnumerateArray()
+            .Concat(json.GetProperty("rooms").EnumerateArray())
+            .ToDictionary(e => e.GetProperty("name").GetString()!, e => e);
+        var expected = new Dictionary<string, string>
+        {
+            ["obj_thing.Step_0"] = "gml_Object_obj_thing_Step_0",
+            ["obj_thing.Alarm_3"] = "gml_Object_obj_thing_Alarm_3",
+            ["r.room"] = "gml_RoomCC_r_Create",
+            ["r.instance_7"] = "gml_RoomCC_r_7_Create",
+        };
+        CollectionAssert.AreEquivalent(expected.Keys.ToList(), entries.Keys.ToList());
+        Assert.AreEqual("obj_thing", entries["r.instance_7"].GetProperty("object").GetString());
+        Assert.AreEqual(JsonValueKind.Null, entries["r.room"].GetProperty("object").ValueKind);
+
+        // The protocol's own six are the same value as the flat entry, tokens and all.
+        var thing = json.GetProperty("objects").EnumerateArray().First(o => o.GetProperty("name").GetString() == "obj_thing");
+        Assert.AreEqual(
+            entries["obj_thing.Step_0"].GetProperty("body").GetRawText(),
+            thing.GetProperty("events").GetProperty("step").GetRawText());
+
+        var inserts = new List<ModInstaller.Insert>();
+        foreach (var (name, codeName) in expected)
+        {
+            var found = new List<(string, string)>();
+            CollectTokens(entries[name].GetProperty("body"), found);
+            Assert.IsTrue(found.Count > 0, $"{name} carried no token");
+            foreach (var (_, token) in found)
             {
-                foreach (var statement in ev.Value.EnumerateArray())
-                {
-                    Assert.IsFalse(statement.TryGetProperty("at", out _), "an event statement carried a token");
-                }
+                StringAssert.StartsWith(token, $"{name}#");
+                StringAssert.EndsWith(token, $",{codeName}");
+                inserts.Add(new ModInstaller.Insert(token, "after", "m_ins"));
             }
         }
+
+        Detour.Install(data, inserts);
+
+        foreach (var codeName in expected.Values)
+        {
+            Assert.IsTrue(
+                data.Code.ByName(codeName)!.Instructions.Any(i =>
+                    i.Kind == UndertaleInstruction.Opcode.Call && i.ValueFunction?.Name?.Content == "m_ins"),
+                $"no insertion landed in {codeName}");
+        }
+
+        // A script's token keeps its three-field shape and still lands in the script.
+        Assert.IsTrue(TokensOf(data).All(t => t.At.Split('#')[1].Split(',').Length == 3));
     }
 }
